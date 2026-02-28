@@ -1,0 +1,79 @@
+{
+  "folders": [
+    {
+      "name": "🚀 CryptoStream Analytics",
+      "path": "."
+    }
+  ],
+  "settings": {
+    "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python",
+    "editor.formatOnSave": true,
+    "editor.rulers": [88],
+    "files.exclude": {
+      "**/__pycache__": true,
+      "**/*.pyc": true,
+      "**/spark-warehouse": true,
+      "**/derby.log": true
+    },
+    "python.analysis.typeCheckingMode": "basic"
+  },
+  "extensions": {
+    "recommendations": [
+      "ms-python.python",
+      "ms-python.black-formatter",
+      "ms-azuretools.vscode-docker",
+      "mtxr.sqltools",
+      "mtxr.sqltools-driver-pg"
+    ]
+  },
+  "launch": {
+    "configurations": [
+      {
+        "name": "▶ Producer Kafka",
+        "type": "python",
+        "request": "launch",
+        "program": "${workspaceFolder}/producer/binance_producer.py",
+        "console": "integratedTerminal"
+      },
+      {
+        "name": "▶ Dashboard Streamlit",
+        "type": "python",
+        "request": "launch",
+        "module": "streamlit",
+        "args": ["run", "${workspaceFolder}/dashboard/app.py"],
+        "console": "integratedTerminal"
+      }
+    ]
+  },
+  "tasks": {
+    "version": "2.0.0",
+    "tasks": [
+      {
+        "label": "🐳 Docker Up",
+        "type": "shell",
+        "command": "docker-compose up -d",
+        "group": "build",
+        "presentation": { "reveal": "always" }
+      },
+      {
+        "label": "🐳 Docker Down",
+        "type": "shell",
+        "command": "docker-compose down",
+        "group": "build"
+      },
+      {
+        "label": "⚡ Spark Submit",
+        "type": "shell",
+        "command": "spark-submit --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.4.0,org.postgresql:postgresql:42.6.0 spark_streaming/stream_processor.py",
+        "group": "build",
+        "presentation": { "reveal": "always" }
+      },
+      {
+        "label": "📦 Install All Dependencies",
+        "type": "shell",
+        "command": "pip install -r producer/requirements.txt && pip install -r spark_streaming/requirements.txt && pip install -r dashboard/requirements.txt",
+        "group": "build"
+      }
+    ]
+  }
+}
