@@ -232,9 +232,9 @@ Le modèle est **indépendant par symbole** — un classifieur dédié par crypt
 
 | Membre          | Branche               | Responsabilité                    |
 |----------------|----------------------|-----------------------------------|
-| [Prénom NOM 1] | `feature/producer`   | Kafka Producer + Docker Compose   |
-| [Prénom NOM 2] | `feature/spark-ml`   | Spark Streaming + ML Model        |
-| [Prénom NOM 3] | `feature/dashboard`  | Streamlit Dashboard + PostgreSQL  |
+| [JAFRA CHAIRI | `feature/producer`   | Kafka Producer + Docker Compose   |
+| [Ryhem Mekni] | `feature/spark-ml`   | Spark Streaming + ML Model        |
+| [Linda BenRjab] | `feature/dashboard`  | Streamlit Dashboard + PostgreSQL  |
 
 **Workflow Git :**
 - Développement sur branche personnelle
