@@ -2,13 +2,24 @@
 dashboard/db.py
 ----------------
 Couche d'accès aux données PostgreSQL pour le dashboard Streamlit.
-Toutes les requêtes utilisent psycopg2 avec RealDictCursor
-pour retourner des listes de dictionnaires.
+Utilise psycopg2 avec RealDictCursor + connection pooling simple.
+
+Modifications :
+  - Ajout d'un système de retry sur connexion
+  - Nouvelle fonction get_correlation_data()
+  - Nouvelle fonction get_alert_history()
+  - get_aggregates() supporte maintenant un filtre par symboles
+  - Meilleure gestion des erreurs avec contexte
 """
 
 import logging
+import time
+from contextlib import contextmanager
+from typing import Optional
+
 import psycopg2
 import psycopg2.extras
+import psycopg2.pool
 
 log = logging.getLogger(__name__)
 
@@ -18,20 +29,46 @@ DB_CONFIG = {
     "dbname":   "cryptostream",
     "user":     "admin",
     "password": "admin123",
+    "connect_timeout": 5,
 }
 
+# ─── Pool de connexions ───────────────────────────────────────────────────────
+_pool: Optional[psycopg2.pool.SimpleConnectionPool] = None
 
+def _get_pool() -> psycopg2.pool.SimpleConnectionPool:
+    global _pool
+    if _pool is None or _pool.closed:
+        _pool = psycopg2.pool.SimpleConnectionPool(
+            minconn=1, maxconn=5, **DB_CONFIG,
+            cursor_factory=psycopg2.extras.RealDictCursor
+        )
+    return _pool
+
+
+@contextmanager
 def get_conn():
-    """Retourne une connexion PostgreSQL avec RealDictCursor."""
-    return psycopg2.connect(**DB_CONFIG, cursor_factory=psycopg2.extras.RealDictCursor)
+    """Context manager avec retry automatique (3 tentatives)."""
+    pool = _get_pool()
+    conn = None
+    for attempt in range(3):
+        try:
+            conn = pool.getconn()
+            yield conn
+            return
+        except psycopg2.OperationalError as e:
+            log.warning(f"Connexion échouée (tentative {attempt + 1}/3) : {e}")
+            if conn:
+                pool.putconn(conn, close=True)
+                conn = None
+            time.sleep(0.5 * (attempt + 1))
+    raise RuntimeError("Impossible de se connecter à PostgreSQL après 3 tentatives.")
+    if conn:
+        pool.putconn(conn)
 
 
 # ─── KPIs temps réel ─────────────────────────────────────────────────────────
 def get_latest_prices() -> list[dict]:
-    """
-    Dernière valeur connue pour chaque symbole.
-    Utilisé pour les métriques KPI en haut du dashboard.
-    """
+    """Dernière valeur connue pour chaque symbole (KPI cards)."""
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
@@ -39,24 +76,27 @@ def get_latest_prices() -> list[dict]:
                     SELECT DISTINCT ON (symbol)
                         symbol,
                         avg_price,
+                        min_price,
+                        max_price,
                         avg_change_pct,
                         trend_label,
                         confidence,
+                        tick_count,
                         window_start
                     FROM crypto_aggregates
                     ORDER BY symbol, window_start DESC
                 """)
                 return [dict(r) for r in cur.fetchall()]
     except Exception as e:
-        log.error(f"get_latest_prices : {e}")
+        log.error(f"get_latest_prices : {e}", exc_info=True)
         return []
 
 
 # ─── Historique des prix ──────────────────────────────────────────────────────
 def get_price_history(symbol: str, limit: int = 60) -> list[dict]:
     """
-    Historique des agrégats pour un symbole donné.
-    Retourné en ordre chronologique (le plus ancien en premier).
+    Historique des agrégats pour un symbole, ordre chronologique.
+    Inclut désormais tick_count pour le graphique de volume/fenêtre.
     """
     try:
         with get_conn() as conn:
@@ -71,6 +111,7 @@ def get_price_history(symbol: str, limit: int = 60) -> list[dict]:
                         price_stddev,
                         avg_change_pct,
                         total_volume,
+                        tick_count,
                         trend_label,
                         confidence,
                         predicted_trend
@@ -79,69 +120,68 @@ def get_price_history(symbol: str, limit: int = 60) -> list[dict]:
                     ORDER BY window_start DESC
                     LIMIT %s
                 """, (symbol, limit))
-                rows = cur.fetchall()
-                return [dict(r) for r in reversed(rows)]
+                return [dict(r) for r in reversed(cur.fetchall())]
     except Exception as e:
-        log.error(f"get_price_history({symbol}) : {e}")
+        log.error(f"get_price_history({symbol}) : {e}", exc_info=True)
         return []
 
 
 # ─── Agrégats multi-symboles ──────────────────────────────────────────────────
-def get_aggregates(hours: int = 1) -> list[dict]:
+def get_aggregates(hours: int = 1, symbols: list[str] | None = None) -> list[dict]:
     """
-    Tous les agrégats des N dernières heures (tous symboles).
-    Utilisé pour les graphiques de volume et volatilité.
+    Agrégats des N dernières heures.
+    Paramètre `symbols` optionnel pour filtrer sur un sous-ensemble.
     """
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
-                cur.execute("""
-                    SELECT
-                        symbol,
-                        window_start,
-                        total_volume,
-                        price_stddev,
-                        trend_label,
-                        avg_price
-                    FROM crypto_aggregates
-                    WHERE window_start >= NOW() - INTERVAL '%s hours'
-                    ORDER BY window_start ASC
-                """, (hours,))
+                if symbols:
+                    placeholders = ",".join(["%s"] * len(symbols))
+                    cur.execute(f"""
+                        SELECT symbol, window_start, total_volume,
+                               price_stddev, trend_label, avg_price, avg_change_pct
+                        FROM crypto_aggregates
+                        WHERE window_start >= NOW() - INTERVAL '{hours} hours'
+                          AND symbol IN ({placeholders})
+                        ORDER BY window_start ASC
+                    """, symbols)
+                else:
+                    cur.execute(f"""
+                        SELECT symbol, window_start, total_volume,
+                               price_stddev, trend_label, avg_price, avg_change_pct
+                        FROM crypto_aggregates
+                        WHERE window_start >= NOW() - INTERVAL '{hours} hours'
+                        ORDER BY window_start ASC
+                    """)
                 return [dict(r) for r in cur.fetchall()]
     except Exception as e:
-        log.error(f"get_aggregates(hours={hours}) : {e}")
+        log.error(f"get_aggregates(hours={hours}) : {e}", exc_info=True)
         return []
 
 
 # ─── Ticks bruts ─────────────────────────────────────────────────────────────
 def get_raw_ticks(symbol: str, limit: int = 100) -> list[dict]:
-    """
-    Ticks bruts pour un symbole (après cleaning Spark).
-    Utilisé pour le graphique de prix haute fréquence.
-    """
+    """Ticks bruts haute fréquence pour un symbole (ordre chrono)."""
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute("""
-                    SELECT event_time, price, volume, price_change_pct
+                    SELECT event_time, price, volume,
+                           price_change_pct, high_24h, low_24h
                     FROM raw_ticks
                     WHERE symbol = %s
                     ORDER BY event_time DESC
                     LIMIT %s
                 """, (symbol, limit))
-                rows = cur.fetchall()
-                return [dict(r) for r in reversed(rows)]
+                return [dict(r) for r in reversed(cur.fetchall())]
     except Exception as e:
-        log.error(f"get_raw_ticks({symbol}) : {e}")
+        log.error(f"get_raw_ticks({symbol}) : {e}", exc_info=True)
         return []
 
 
 # ─── Statistiques du modèle ML ───────────────────────────────────────────────
 def get_model_stats() -> list[dict]:
-    """
-    Distribution des prédictions par symbole sur la dernière heure.
-    Utilisé pour évaluer la qualité du classifieur.
-    """
+    """Distribution des prédictions par symbole sur la dernière heure."""
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
@@ -150,7 +190,9 @@ def get_model_stats() -> list[dict]:
                         symbol,
                         trend_label,
                         COUNT(*) AS count,
-                        AVG(confidence) AS avg_confidence
+                        AVG(confidence)      AS avg_confidence,
+                        MIN(confidence)      AS min_confidence,
+                        MAX(confidence)      AS max_confidence
                     FROM crypto_aggregates
                     WHERE window_start >= NOW() - INTERVAL '1 hour'
                       AND trend_label != 'En apprentissage'
@@ -159,18 +201,63 @@ def get_model_stats() -> list[dict]:
                 """)
                 return [dict(r) for r in cur.fetchall()]
     except Exception as e:
-        log.error(f"get_model_stats : {e}")
+        log.error(f"get_model_stats : {e}", exc_info=True)
+        return []
+
+
+# ─── NOUVEAU : Corrélation inter-symboles ─────────────────────────────────────
+def get_correlation_data(hours: int = 2) -> dict[str, list]:
+    """
+    Retourne un dict { symbol: [avg_price, ...] } aligné sur les mêmes
+    fenêtres temporelles — utilisé pour calculer la matrice de corrélation.
+    """
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"""
+                    SELECT symbol, window_start, avg_price
+                    FROM crypto_aggregates
+                    WHERE window_start >= NOW() - INTERVAL '{hours} hours'
+                    ORDER BY symbol, window_start
+                """)
+                rows = cur.fetchall()
+                result: dict[str, list] = {}
+                for r in rows:
+                    result.setdefault(r["symbol"], []).append(
+                        {"ts": r["window_start"], "price": r["avg_price"]}
+                    )
+                return result
+    except Exception as e:
+        log.error(f"get_correlation_data : {e}", exc_info=True)
+        return {}
+
+
+# ─── NOUVEAU : Historique des alertes de variation brusque ───────────────────
+def get_price_alerts(threshold_pct: float = 1.5, limit: int = 20) -> list[dict]:
+    """
+    Retourne les fenêtres où |avg_change_pct| dépasse le seuil donné.
+    Utilisé pour la section "Alertes" du dashboard.
+    """
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT symbol, window_start, avg_price,
+                           avg_change_pct, trend_label, confidence
+                    FROM crypto_aggregates
+                    WHERE ABS(avg_change_pct) >= %s
+                    ORDER BY window_start DESC
+                    LIMIT %s
+                """, (threshold_pct, limit))
+                return [dict(r) for r in cur.fetchall()]
+    except Exception as e:
+        log.error(f"get_price_alerts : {e}", exc_info=True)
         return []
 
 
 # ─── Santé de la pipeline ─────────────────────────────────────────────────────
 def get_pipeline_health() -> dict:
-    """
-    Retourne des indicateurs de santé de la pipeline :
-    - nombre total de ticks reçus
-    - dernier tick reçu
-    - nombre d'agrégats calculés
-    """
+    """Indicateurs de santé : ticks reçus, dernier tick, agrégats calculés."""
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
@@ -183,11 +270,23 @@ def get_pipeline_health() -> dict:
                 cur.execute("SELECT COUNT(*) AS total FROM crypto_aggregates")
                 total_agg = cur.fetchone()["total"]
 
+                # Nouveau : calcul du lag moyen (secondes entre ticks)
+                cur.execute("""
+                    SELECT EXTRACT(EPOCH FROM (MAX(event_time) - MIN(event_time)))
+                           / NULLIF(COUNT(*) - 1, 0) AS avg_lag_s
+                    FROM (
+                        SELECT event_time FROM raw_ticks
+                        ORDER BY event_time DESC LIMIT 20
+                    ) sub
+                """)
+                avg_lag = cur.fetchone()["avg_lag_s"]
+
                 return {
-                    "total_ticks":   total_ticks,
-                    "last_tick":     last_tick,
-                    "total_aggregates": total_agg,
+                    "total_ticks":       total_ticks,
+                    "last_tick":         last_tick,
+                    "total_aggregates":  total_agg,
+                    "avg_tick_lag_s":    round(avg_lag, 2) if avg_lag else None,
                 }
     except Exception as e:
-        log.error(f"get_pipeline_health : {e}")
+        log.error(f"get_pipeline_health : {e}", exc_info=True)
         return {}
